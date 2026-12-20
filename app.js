@@ -26,6 +26,13 @@ let wasmReady = null;
 let shazamio = null;
 let stopTimer = 0;
 let watchdog = 0;
+let tickTimer = 0;
+let hideCleanupFn = null;
+let chunks = [];
+
+// Прокси к Shazam: Google Apps Script (script.google.com) — из школы и с
+// телефона доступен стабильно, отвечает CORS-заголовком *.
+const PROXY_URL = "https://script.google.com/macros/s/AKfycbxuON9Pm51TUtLxjmfU8XDNro4lvqNPQPwKcAV7olEd39nPRA2c-myGbT_I4aQAWdVCSg/exec";
 
 const SAMPLE_RATE = 48000;
 const SECONDS = 13;
@@ -129,39 +136,49 @@ function newUuid() {
   return Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("").toUpperCase();
 }
 
-/* PCM → подпись Shazam через WASM → ответ Shazam через свой прокси.
-   Два бэкенда:
-   1. Netlify _redirects: /api/recognize/<uuid>/<uuid> → amp.shazam.com (тот же
-      origin, CORS не нужен; Shazam отвечает своим JSON напрямую);
-   2. Cloudflare Pages воркер (запасной): POST /api/recognize → {ok, track}.
-   Пробуем первый, при 404/405 — второй. */
+/* PCM → подпись Shazam через WASM → ответ Shazam через прокси.
+   Основной путь — Google Apps Script (script.google.com): POST с
+   Content-Type text/plain (без preflight), GAS отвечает 302 на
+   script.googleusercontent.com с Access-Control-Allow-Origin: *.
+   Запасной — свой же origin /api/recognize (воркер/редирект). */
 async function recognizePcm(pcm, sr) {
   await loadWasm();
   const sig = shazamio.DecodedSignature.new(pcm, sr, 1);
   const body = JSON.stringify({
-    uri: sig.uri,
-    samplems: sig.samplems,
     timezone: "Europe/Moscow",
+    signature: { uri: sig.uri, samplems: sig.samplems },
+    timestamp: Date.now(),
+    context: {},
+    geolocation: {},
   });
-  const opts = { method: "POST", headers: { "Content-Type": "application/json" }, body };
   try {
-    const u = () => newUuid();
-    const r = await fetchWithTimeout(`/api/recognize/${u()}/${u()}`, opts, 30000);
-    if (r.status !== 404 && r.status !== 405) {
-      const j = await r.json().catch(() => null);
-      if (j && typeof j === "object" && (Array.isArray(j.matches) || j.track)) {
-        const has = (j.matches && j.matches.length) || j.track;
-        if (!has || !j.track) throw new Error("Shazam не узнал — попробуй громче или 10–12 секунд без пауз");
-        return j.track;
-      }
-      if (j && j.ok && j.track) return j.track;
-      throw new Error((j && j.reason) || "Shazam не узнал");
+    let j = null;
+    try {
+      const r = await fetchWithTimeout(
+        PROXY_URL,
+        { method: "POST", headers: { "Content-Type": "text/plain;charset=utf-8" }, body },
+        30000,
+      );
+      j = await r.json().catch(() => null);
+    } catch (e) {
+      j = null;
     }
-    // запасной: воркер Pages
-    const r2 = await fetchWithTimeout("/api/recognize", opts, 30000);
-    const j2 = await r2.json().catch(() => ({ ok: false, reason: "сервер вернул не JSON" }));
-    if (!j2.ok || !j2.track) throw new Error(j2.reason || "Shazam не узнал");
-    return j2.track;
+    if (!j) {
+      // запасной путь — тот же origin
+      const r2 = await fetchWithTimeout(
+        "/api/recognize",
+        { method: "POST", headers: { "Content-Type": "application/json" }, body },
+        30000,
+      );
+      j = await r2.json().catch(() => null);
+    }
+    if (!j) throw new Error("сервер не ответил");
+    if (j.ok === false) throw new Error(j.reason || "сервер не смог спросить Shazam");
+    if (Array.isArray(j.matches) && j.matches.length === 0) {
+      throw new Error("Shazam не узнал — попробуй громче или 10–12 секунд без пауз");
+    }
+    if (j.track) return j.track;
+    throw new Error("Shazam не узнал — попробуй громче или 10–12 секунд без пауз");
   } finally {
     sig.free();
   }
@@ -277,6 +294,8 @@ async function sendBlob(blob) {
 function stopMic() {
   if (stopTimer) { clearTimeout(stopTimer); stopTimer = 0; }
   if (watchdog) { clearTimeout(watchdog); watchdog = 0; }
+  if (tickTimer) { clearInterval(tickTimer); tickTimer = 0; }
+  if (hideCleanupFn) { hideCleanupFn(); hideCleanupFn = null; }
   cancelAnimationFrame(rafId);
   try { if (proc) { proc.onaudioprocess = null; proc.disconnect(); } } catch {}
   try { if (stream) stream.getTracks().forEach(t => t.stop()); } catch {}
@@ -291,7 +310,9 @@ function stopMic() {
 /* Повторный тап во время записи/поиска — отмена. Иначе «зависло» не вылечить. */
 function cancelCurrent() {
   cancelled = true;
+  if (tickTimer) { clearInterval(tickTimer); tickTimer = 0; }
   stopMic();
+  chunks.length = 0;
   setBusy(false);
   setState("отменил — нажми ещё раз");
 }
@@ -373,7 +394,7 @@ async function start() {
     const total = SECONDS;
     let left = total;
     setState("слушаю… ещё " + left + " с");
-    const tick = setInterval(() => {
+    tickTimer = setInterval(() => {
       left -= 1;
       if (left > 0 && busy && !cancelled) setState("слушаю… ещё " + left + " с");
     }, 1000);
@@ -383,7 +404,6 @@ async function start() {
     watchdog = setTimeout(() => {
       if (!busy) return;
       cancelled = true;
-      clearInterval(tick);
       stopMic();
       setBusy(false);
       setState("запись не получилась — попробуй ещё раз", true);
@@ -392,14 +412,11 @@ async function start() {
     const onHide = () => {
       if (document.visibilityState === "hidden" && busy && !cancelled) finishRecord(sr);
     };
+    hideCleanupFn = () => { document.removeEventListener("visibilitychange", onHide); };
     document.addEventListener("visibilitychange", onHide);
-    const onceHidden = () => document.removeEventListener("visibilitychange", onHide);
-    stopTimer._cleanup = onceHidden;
 
     function finishRecord(rate) {
-      if (stopTimer) { clearTimeout(stopTimer); stopTimer = 0; }
-      if (tick) clearInterval(tick);
-      if (onceHidden) onceHidden();
+      stopMic();
       if (!busy || cancelled) return;
       // склеиваем куски в один Float32Array
       let totalLen = 0;
@@ -408,7 +425,6 @@ async function start() {
       let off = 0;
       for (const c of chunks) { pcm.set(c, off); off += c.length; }
       chunks.length = 0;
-      stopMic();
       if (pcm.length < rate * 1) {
         setBusy(false);
         setState("слишком тихо — попробуй ближе к музыке", true);
