@@ -1,0 +1,5 @@
+# /api/recognize/:a/:b -> Shazam discovery API (reverse proxy, same-origin, no CORS)
+# Тело POST и метод сохраняются; UUID в пути генерирует клиент.
+/api/recognize/:a/:b  https://amp.shazam.com/discovery/v5/en-US/GB/iphone/-/tag/:a/:b?sync=true&webv3=true&sampling=true&connected=&shazamapiversion=v3&sharehub=true&hubv5minorversion=v5.1&hidelb=true&video=v3  200
+
+/api/health  /health.json  200
