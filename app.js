@@ -364,6 +364,11 @@ async function start() {
         throw e;
       }
     }
+    if (cancelled || !busy) {
+      // отменили, пока висело разрешение на микрофон
+      try { s.getTracks().forEach(t => t.stop()); } catch {}
+      return;
+    }
     stream = s;
     const AC = window.AudioContext || window.webkitAudioContext;
     ac = new AC({ sampleRate: SAMPLE_RATE });
