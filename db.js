@@ -24,6 +24,12 @@ function _escapeRe(s) {
   return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
+// Границы слова без lookbehind: Safari до 16.4 не поддерживает (?<!...).
+// pre — класс символов, которые не могут стоять перед словом.
+function _hasWord(blob, word, pre) {
+  return new RegExp("(^|[^" + pre + "])" + _escapeRe(word) + "(?![а-яa-z])").test(blob);
+}
+
 // Сравнение по границам слов, а не подстрокой: иначе «part» находится в
 // «Part Chimp», «berg» — в «Bergen», «bach» — в «Bachata».
 function findComposer(...texts) {
@@ -36,7 +42,7 @@ function findComposer(...texts) {
   for (const [name, key] of ru) {
     const f = fold(name);
     if (name.length <= 4 && !ctx) continue;
-    if (new RegExp("(?<![а-яa-z])" + _escapeRe(f) + "(?![а-яa-z])").test(blob)) {
+    if (_hasWord(blob, f, "а-яa-z")) {
       if (_BY_KEY[key]) return _BY_KEY[key];
     }
   }
@@ -48,7 +54,7 @@ function findComposer(...texts) {
   for (const [name, comp] of pairs) {
     if (name.length < 3) continue;
     if (name.length <= 4 && !ctx) continue;
-    if (new RegExp("(?<![a-z])" + _escapeRe(name) + "(?![a-z])").test(blob)) return comp;
+    if (_hasWord(blob, name, "а-яa-z")) return comp;
   }
   return null;
 }
