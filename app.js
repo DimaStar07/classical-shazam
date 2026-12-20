@@ -17,6 +17,7 @@ for (let i = 0; i < BARS; i++) {
 
 let busy = false;
 let cancelled = false;
+let gen = 0;
 let ac = null;
 let stream = null;
 let proc = null;
@@ -130,17 +131,11 @@ async function fetchWithTimeout(url, opts, ms) {
   }
 }
 
-function newUuid() {
-  if (globalThis.crypto && crypto.randomUUID) return crypto.randomUUID().toUpperCase();
-  const b = crypto.getRandomValues(new Uint8Array(16));
-  return Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("").toUpperCase();
-}
-
 /* PCM → подпись Shazam через WASM → ответ Shazam через прокси.
    Основной путь — Google Apps Script (script.google.com): POST с
    Content-Type text/plain (без preflight), GAS отвечает 302 на
    script.googleusercontent.com с Access-Control-Allow-Origin: *.
-   Запасной — свой же origin /api/recognize (воркер/редирект). */
+   Запасной — свой же origin /api/recognize (если он есть на хостинге). */
 async function recognizePcm(pcm, sr) {
   await loadWasm();
   const sig = shazamio.DecodedSignature.new(pcm, sr, 1);
@@ -159,18 +154,23 @@ async function recognizePcm(pcm, sr) {
         { method: "POST", headers: { "Content-Type": "text/plain;charset=utf-8" }, body },
         30000,
       );
-      j = await r.json().catch(() => null);
+      const txt = await r.text();
+      try { j = JSON.parse(txt); } catch { j = null; }
+      // GAS при ошибке отдаёт HTML (не JSON) — тогда пробуем запасной путь
     } catch (e) {
       j = null;
     }
     if (!j) {
-      // запасной путь — тот же origin
-      const r2 = await fetchWithTimeout(
-        "/api/recognize",
-        { method: "POST", headers: { "Content-Type": "application/json" }, body },
-        30000,
-      );
-      j = await r2.json().catch(() => null);
+      try {
+        const r2 = await fetchWithTimeout(
+          "/api/recognize",
+          { method: "POST", headers: { "Content-Type": "application/json" }, body },
+          30000,
+        );
+        j = await r2.json().catch(() => null);
+      } catch (e) {
+        j = null;
+      }
     }
     if (!j) throw new Error("сервер не ответил");
     if (j.ok === false) throw new Error(j.reason || "сервер не смог спросить Shazam");
@@ -271,20 +271,25 @@ function emptyHint(msg) {
   card.className = "card show";
 }
 
+/* Сессия (gen) растёт при каждом новом запуске и отмене. Хвост старого
+   запроса видит gen !== myGen и молчит — иначе он мог бы перетереть
+   результат новой записи и сбросить busy. */
 async function sendBlob(blob) {
-  cancelled = false;
+  const myGen = ++gen;
+  const stale = () => gen !== myGen;
   setState("считаю отпечаток…");
   try {
     const { pcm, sr } = await blobToPcm(blob);
-    if (cancelled) return;
+    if (stale()) return;
     setState("сравниваю с базой…");
     const track = await recognizePcm(pcm, sr);
-    if (cancelled) return;
+    if (stale()) return;
     const j = describe(track || {});
     setBusy(false);
     setState("готово");
     render(j);
   } catch (e) {
+    if (stale()) return;
     setBusy(false);
     setState(String(e.message || e).slice(0, 120), true);
     emptyHint("Не получилось: " + String(e.message || e).slice(0, 120));
@@ -310,6 +315,7 @@ function stopMic() {
 /* Повторный тап во время записи/поиска — отмена. Иначе «зависло» не вылечить. */
 function cancelCurrent() {
   cancelled = true;
+  gen++;
   if (tickTimer) { clearInterval(tickTimer); tickTimer = 0; }
   stopMic();
   chunks.length = 0;
@@ -338,7 +344,7 @@ async function start() {
     return;
   }
 
-  busy = true;
+  const myGen = ++gen;
   cancelled = false;
   mic.classList.add("on");
   bars.classList.add("show");
@@ -348,6 +354,12 @@ async function start() {
   // Ограничение по памяти: огромный файл декодируется целиком и валит вкладку.
   // Он проверяется в обработчике файла; здесь — запись с микрофона.
   try {
+    // AudioContext создаём ДО await getUserMedia: на iOS Safari resume() вне
+    // пользовательского жеста молча не срабатывает, и запись зависает.
+    const AC = window.AudioContext || window.webkitAudioContext;
+    ac = new AC({ sampleRate: SAMPLE_RATE });
+    if (ac.state === "suspended") ac.resume().catch(() => {});
+    const earlyAc = ac;
     let s;
     try {
       s = await navigator.mediaDevices.getUserMedia({
@@ -364,14 +376,16 @@ async function start() {
         throw e;
       }
     }
-    if (cancelled || !busy) {
+    if (gen !== myGen) {
       // отменили, пока висело разрешение на микрофон
       try { s.getTracks().forEach(t => t.stop()); } catch {}
+      try { earlyAc.close().catch(() => {}); } catch {}
+      if (ac === earlyAc) ac = null;
       return;
     }
+    busy = true;
     stream = s;
-    const AC = window.AudioContext || window.webkitAudioContext;
-    ac = new AC({ sampleRate: SAMPLE_RATE });
+    ac = earlyAc;
     if (ac.state === "suspended") await ac.resume().catch(() => {});
     const sr = ac.sampleRate || SAMPLE_RATE;
     const src = ac.createMediaStreamSource(stream);
@@ -407,8 +421,9 @@ async function start() {
     // Сторож: если onaudioprocess не пришёл вовсе (микрофон отобрали, вкладка
     // уснула) — через 30 с всё равно освобождаем кнопку и пишем что случилось.
     watchdog = setTimeout(() => {
-      if (!busy) return;
+      if (!busy || gen !== myGen) return;
       cancelled = true;
+      gen++;
       stopMic();
       setBusy(false);
       setState("запись не получилась — попробуй ещё раз", true);
@@ -422,7 +437,7 @@ async function start() {
 
     function finishRecord(rate) {
       stopMic();
-      if (!busy || cancelled) return;
+      if (!busy || cancelled || gen !== myGen) return;
       // склеиваем куски в один Float32Array
       let totalLen = 0;
       for (const c of chunks) totalLen += c.length;
@@ -432,21 +447,22 @@ async function start() {
       chunks.length = 0;
       if (pcm.length < rate * 1) {
         setBusy(false);
-        setState("слишком тихо — попробуй ближе к музыке", true);
-        emptyHint("Слишком тихо — поднеси телефон ближе к музыке и нажми ещё раз.");
+        setState("запись не получилась — попробуй ещё раз", true);
+        emptyHint("Запись получилась слишком короткой — поднеси телефон ближе к музыке и нажми ещё раз.");
         return;
       }
-      // дальше — через sendBlob-подобный путь: отпечаток + запрос
+      // дальше — отпечаток + запрос; сессия та же (myGen), чтобы отмена работала
       (async () => {
         try {
           setState("считаю отпечаток…");
           const track = await recognizePcm(pcm, rate);
-          if (cancelled) return;
+          if (gen !== myGen) return;
           const j = describe(track || {});
           setBusy(false);
           setState("готово");
           render(j);
         } catch (e) {
+          if (gen !== myGen) return;
           setBusy(false);
           setState(String(e.message || e).slice(0, 120), true);
           emptyHint("Не получилось: " + String(e.message || e).slice(0, 120));
@@ -466,6 +482,7 @@ mic.addEventListener("click", start);
 fileInput.addEventListener("change", async () => {
   const f = fileInput.files && fileInput.files[0];
   if (!f) return;
+  if (busy) cancelCurrent(); // выбор файла во время записи — отменяем запись
   if (f.size > 40 * 1024 * 1024) {
     setState("файл слишком большой", true);
     emptyHint("Файл больше 40 МБ — обрежь первые 20–30 секунд или запиши с микрофона.");
@@ -475,7 +492,6 @@ fileInput.addEventListener("change", async () => {
   setBusy(true);
   setState("читаю файл…");
   await sendBlob(f);
-  setBusy(false);
   fileInput.value = "";
 });
 
